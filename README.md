@@ -29,7 +29,6 @@ Nautilus（GNOME 文件）角标扩展：右键给文件/文件夹加角标，�
 
 - 配置：`~/.config/nautilus-emblem/config.json`（完整示例见 [config.example.json](config.example.json)）：
   - `max_emblems`：角标数量上限，`0` 为不限（默认）。
-  - `rules`：按文件名、扩展名等自动加角标规则。
   - `git_auto` / `git_scan_root` / `git_scan_depth` / `git_scan_interval`：Git 自动扫描开关、根目录、层数与间隔秒数（`0` 表示只启动时扫一次）。
 - 角标数据：`~/.local/share/nautilus-emblem/badges.json`，每条记录带可读 `path` 和 `emblems` 列表。
 
