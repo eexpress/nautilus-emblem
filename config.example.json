@@ -1,0 +1,17 @@
+{
+  "max_emblems": 0,
+  "rules": [
+    {
+      "names": [".git", "TODO.md"],
+      "emblem": "important"
+    },
+    {
+      "extensions": [".vala", ".py"],
+      "emblem": "ne-progress"
+    }
+  ],
+  "git_auto": true,
+  "git_scan_root": "~",
+  "git_scan_depth": 2,
+  "git_scan_interval": 60
+}
