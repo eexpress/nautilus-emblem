@@ -15,7 +15,7 @@ from nautilus_emblem import (  # noqa: E402
 )
 
 GIT_AVAILABLE = shutil.which("git") is not None
-GIT_STATUS_ARGS = ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=no"]
+GIT_STATUS_ARGS = ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=normal"]
 
 
 def run_cmd(cwd, *args):
@@ -105,6 +105,10 @@ class GitTests(unittest.TestCase):
         self.assertEqual(p("# branch.oid abc\n# branch.upstream origin/main\n# branch.ab +2 -0\n"), GIT_PUSH_NO)
         self.assertEqual(p("# branch.oid abc\n# branch.head main\n"), GIT_PUSH_NO)
         self.assertEqual(p("# branch.oid (initial)\n# branch.upstream origin/main\n"), GIT_PUSH_NO)
+        base = "# branch.oid abc\n# branch.upstream origin/main\n# branch.ab +0 -0\n"
+        self.assertEqual(p(base + "? untracked.txt\n"), GIT_PUSH_NO)
+        self.assertEqual(p(base + "1 .M N... 100644 100644 100644 abc def a.txt\n"), GIT_PUSH_NO)
+        self.assertEqual(p(base + "2 .M N... 100644 100644 100644 abc def a.txt\n"), GIT_PUSH_NO)
 
     def test_discover_depth_hidden_symlink_nested_worktree(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -140,6 +144,14 @@ class GitTests(unittest.TestCase):
             run_cmd(repo, "git", "push")
             scan_once_sync(store, tmp)
             self.assertIn(GIT_PUSH_OK, store.get(Gio.File.new_for_path(repo).get_uri()))
+            # 未跟踪文件 / 未提交修改 → 红叉；清理后恢复绿勾
+            open(os.path.join(repo, "xxxx"), "w").close()
+            self.assertEqual(status_of(repo), GIT_PUSH_NO)
+            os.remove(os.path.join(repo, "xxxx"))
+            self.assertEqual(status_of(repo), GIT_PUSH_OK)
+            with open(os.path.join(repo, "a.txt"), "a") as f:
+                f.write("dirty")
+            self.assertEqual(status_of(repo), GIT_PUSH_NO)
 
 
 if __name__ == "__main__":

@@ -3,5 +3,5 @@
   "git_auto": true,
   "git_scan_root": "~",
   "git_scan_depth": 2,
-  "git_scan_interval": 60
+  "git_scan_interval": 30
 }

@@ -37,9 +37,9 @@ SYSTEM_BADGES = [
 ]
 DEFAULT_CONFIG = {
     "max_emblems": 0, "git_auto": True, "git_scan_root": "~",
-    "git_scan_depth": 2, "git_scan_interval": 60,
+    "git_scan_depth": 2, "git_scan_interval": 30,
 }
-_GIT_STATUS_ARGS = ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=no"]
+_GIT_STATUS_ARGS = ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=normal"]
 
 
 def normalize_keyword(kw: str) -> str:
@@ -69,6 +69,28 @@ def _uri_key(uri: str) -> str:
 def _display_path(uri: str) -> str:
     p = Gio.File.new_for_uri(uri).get_path()
     return p if p else uri
+
+
+def cleanup_legacy_metadata(paths) -> None:
+    """清理早期版本写入 GVFS metadata::emblems 的 ne-* 角标，避免与扩展角标叠加显示。"""
+    for p in paths:
+        if not p or not os.path.exists(p):
+            continue
+        try:
+            f = Gio.File.new_for_path(p)
+            info = f.query_info("metadata::emblems", Gio.FileQueryInfoFlags.NONE, None)
+            if info.get_attribute_type("metadata::emblems") == Gio.FileAttributeType.STRINGV:
+                vals = list(info.get_attribute_stringv("metadata::emblems") or [])
+            else:
+                v = info.get_attribute_string("metadata::emblems")
+                vals = v.split(",") if v else []
+            keep = [v for v in vals if v.strip() and not normalize_keyword(v).startswith("ne-")]
+            if keep != vals:
+                out = Gio.FileInfo()
+                out.set_attribute_stringv("metadata::emblems", keep)
+                f.set_attributes_from_info(out, Gio.FileQueryInfoFlags.NONE, None)
+        except Exception:
+            pass
 
 
 class Config:
@@ -200,9 +222,15 @@ class BadgeStore:
 
 
 def parse_git_status_porcelain_v2(text: str) -> str:
+    """工作区干净（含无未跟踪文件）且已提交内容全部推送到上游时返回绿勾，否则红叉。"""
     oid_ok = upstream = False
     ahead = None
+    dirty = False
     for line in text.splitlines():
+        if not line.startswith("#"):
+            if line.strip():
+                dirty = True
+            continue
         for prefix in ("# branch.oid ", "# branch.upstream ", "# branch.ab "):
             if line.startswith(prefix):
                 val = line[len(prefix):].strip()
@@ -212,7 +240,7 @@ def parse_git_status_porcelain_v2(text: str) -> str:
                     upstream = bool(val)
                 elif m := re.search(r"\+(\d+)", val):
                     ahead = int(m.group(1))
-    return GIT_PUSH_OK if (oid_ok and upstream and ahead == 0) else GIT_PUSH_NO
+    return GIT_PUSH_OK if (not dirty and oid_ok and upstream and ahead == 0) else GIT_PUSH_NO
 
 
 def discover_git_repos(scan_root: str, max_depth: int = 2) -> list[str]:
@@ -253,6 +281,7 @@ class NautilusEmblemExtension(GObject.GObject, Nautilus.InfoProvider, Nautilus.M
         self._git_procs: dict = {}   # proc -> [root, timer_id|None]
         self._git_results, self._last_git_results = {}, None
         self._git_tick_source = None
+        cleanup_legacy_metadata(self._store._paths.values())
         if self._config.get("git_auto"):
             self._git_tick_source = GLib.timeout_add(1500, self._on_git_scan_tick)
 
