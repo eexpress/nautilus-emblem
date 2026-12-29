@@ -281,6 +281,7 @@ class NautilusEmblemExtension(GObject.GObject, Nautilus.InfoProvider, Nautilus.M
         self._git_procs: dict = {}   # proc -> [root, timer_id|None]
         self._git_results, self._last_git_results = {}, None
         self._git_tick_source = None
+        self._last_view_dir, self._switch_timer = None, None
         cleanup_legacy_metadata(self._store._paths.values())
         if self._config.get("git_auto"):
             self._git_tick_source = GLib.timeout_add(1500, self._on_git_scan_tick)
@@ -304,8 +305,24 @@ class NautilusEmblemExtension(GObject.GObject, Nautilus.InfoProvider, Nautilus.M
 
     def update_file_info(self, file) -> None:
         if not file.is_gone():
-            self._track(file.get_uri(), file)
-            self._apply(file, file.get_uri())
+            uri = file.get_uri()
+            self._track(uri, file)
+            self._apply(file, uri)
+            # Nautilus 4.1 无 LocationWidgetProvider：借目录条目加载检测目录切换，防抖后触发扫描
+            parent = Gio.File.new_for_uri(uri).get_parent()
+            p_uri = parent.get_uri() if parent else uri
+            if p_uri != self._last_view_dir:
+                self._last_view_dir = p_uri
+                if self._config.get("git_auto"):
+                    if self._switch_timer is not None:
+                        GLib.source_remove(self._switch_timer)
+                    self._switch_timer = GLib.timeout_add(800, self._on_switch_scan)
+
+    def _on_switch_scan(self):
+        self._switch_timer = None
+        if self._config.get("git_auto"):
+            self._start_git_scan()
+        return False
 
     def _refresh(self, uris: list[str], extra: dict | None = None) -> None:
         extra = extra or {}
