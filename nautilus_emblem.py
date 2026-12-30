@@ -1,7 +1,7 @@
 """Nautilus 角标扩展：右键手动角标 + Git 仓库推送状态自动角标（nautilus-python / Nautilus 4.1）。
 
 - 角标统一存 JSON，通过 InfoProvider.add_emblem 显示；菜单变更后直接重建已显示句柄上的角标。
-- 菜单仅在选中文件/文件夹时出现；Emoji 图标（Nautilus 4.1 的 MenuItem icon 属性无效）。
+- 菜单仅在选中文件/文件夹时出现单个「🏷️ 角标」项，点击直接弹出 GTK4 真实图标网格。
 - Git 状态在 GLib 主循环上用 Gio.Subprocess 异步扫描，不阻塞界面。
 """
 from __future__ import annotations
@@ -14,7 +14,9 @@ import sys
 import gi
 
 gi.require_version("Nautilus", "4.1")
-from gi.repository import GLib, Gio, GObject, Nautilus  # noqa: E402
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, GLib, Gio, GObject, Gtk, Nautilus  # noqa: E402
 
 DATA_HOME = os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share"))
 CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
@@ -24,17 +26,18 @@ CONFIG_PATH = os.path.join(CONFIG_HOME, "nautilus-emblem", "config.json")
 GIT_PUSH_OK, GIT_PUSH_NO = "ne-push-ok", "ne-push-no"
 GIT_KEYWORDS = (GIT_PUSH_OK, GIT_PUSH_NO)
 CUSTOM_BADGES = [
-    ("ne-star", "⭐", "收藏星"), ("ne-important", "❗", "重要"),
-    ("ne-progress", "🕒", "进行中"), ("ne-done", "✅", "已完成"),
+    ("ne-star", "收藏星"), ("ne-important", "重要"),
+    ("ne-progress", "进行中"), ("ne-done", "已完成"),
 ]
 SYSTEM_BADGES = [
-    ("default", "✅", "默认"), ("favorite", "❤️", "红心"), ("important", "❗", "重要"),
-    ("urgent", "⏰", "紧急"), ("new", "🔵", "新标记"), ("generic", "➕", "通用"),
-    ("documents", "📄", "文档"), ("downloads", "⬇️", "下载"), ("mail", "✉️", "邮件"),
-    ("package", "📦", "包裹"), ("photos", "🖼️", "照片"), ("system", "⚙️", "系统"),
-    ("web", "🌐", "网页"), ("shared", "🔀", "共享"), ("readonly", "🔒", "只读"),
-    ("symbolic-link", "↗️", "链接"), ("synchronizing", "🔄", "同步"), ("unreadable", "🚫", "不可读"),
+    ("default", "默认"), ("favorite", "红心"), ("important", "重要"),
+    ("urgent", "紧急"), ("new", "新标记"), ("generic", "通用"),
+    ("documents", "文档"), ("downloads", "下载"), ("mail", "邮件"),
+    ("package", "包裹"), ("photos", "照片"), ("system", "系统"),
+    ("web", "网页"), ("shared", "共享"), ("readonly", "只读"),
+    ("symbolic-link", "链接"), ("synchronizing", "同步"), ("unreadable", "不可读"),
 ]
+BADGE_LABELS = dict(CUSTOM_BADGES + SYSTEM_BADGES)
 DEFAULT_CONFIG = {
     "max_emblems": 0, "git_auto": True, "git_scan_root": "~",
     "git_scan_depth": 2, "git_scan_interval": 30,
@@ -64,33 +67,6 @@ def _uri_key(uri: str) -> str:
         return f"{st.st_dev}:{st.st_ino}" if st else f"uri:{uri}"
     except OSError:
         return f"uri:{uri}"
-
-
-def _display_path(uri: str) -> str:
-    p = Gio.File.new_for_uri(uri).get_path()
-    return p if p else uri
-
-
-def cleanup_legacy_metadata(paths) -> None:
-    """清理早期版本写入 GVFS metadata::emblems 的 ne-* 角标，避免与扩展角标叠加显示。"""
-    for p in paths:
-        if not p or not os.path.exists(p):
-            continue
-        try:
-            f = Gio.File.new_for_path(p)
-            info = f.query_info("metadata::emblems", Gio.FileQueryInfoFlags.NONE, None)
-            if info.get_attribute_type("metadata::emblems") == Gio.FileAttributeType.STRINGV:
-                vals = list(info.get_attribute_stringv("metadata::emblems") or [])
-            else:
-                v = info.get_attribute_string("metadata::emblems")
-                vals = v.split(",") if v else []
-            keep = [v for v in vals if v.strip() and not normalize_keyword(v).startswith("ne-")]
-            if keep != vals:
-                out = Gio.FileInfo()
-                out.set_attribute_stringv("metadata::emblems", keep)
-                f.set_attributes_from_info(out, Gio.FileQueryInfoFlags.NONE, None)
-        except Exception:
-            pass
 
 
 class Config:
@@ -182,7 +158,7 @@ class BadgeStore:
         for uri, vals in plans.items():
             key, clean = _uri_key(uri), _clean_keywords(vals)
             if clean:
-                entries[key], paths[key] = clean, _display_path(uri)
+                entries[key], paths[key] = clean, (Gio.File.new_for_uri(uri).get_path() or uri)
             else:
                 entries.pop(key, None)
                 paths.pop(key, None)
@@ -271,18 +247,156 @@ def discover_git_repos(scan_root: str, max_depth: int = 2) -> list[str]:
     return sorted(found)
 
 
+_PICKER_CSS_LOADED = False
+
+
+def _set_margins(widget, value: int) -> None:
+    for setter in (widget.set_margin_top, widget.set_margin_bottom, widget.set_margin_start, widget.set_margin_end):
+        setter(value)
+
+
+def install_picker_css() -> None:
+    global _PICKER_CSS_LOADED
+    display = Gdk.Display.get_default()
+    if display is None or _PICKER_CSS_LOADED:
+        return
+    provider = Gtk.CssProvider()
+    provider.load_from_string(
+        ".ne-emblem-picker { border: 1px solid rgba(128,128,128,.65); border-radius: 12px; }"
+        ".ne-emblem-picker .ne-badge-label { font-size: 11px; }"
+    )
+    Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    _PICKER_CSS_LOADED = True
+
+
+class BadgePickerWindow(Gtk.Window):
+    """依附 Nautilus 的固定尺寸模态图标选择窗口。"""
+
+    def __init__(self, store, uris, fis, on_change, on_close):
+        install_picker_css()
+        super().__init__(title="角标面板", default_width=520, default_height=500, modal=True, resizable=False)
+        self.add_css_class("ne-emblem-picker")
+        self._store, self._on_change, self._on_close_cb = store, on_change, on_close
+        self._uris, self._fis = [], []
+        self._buttons: dict[str, Gtk.ToggleButton] = {}
+        self._labels: dict[str, Gtk.Label] = {}
+        self._updating = False
+        self._timer_id = None
+
+        parent = self._find_nautilus_window()
+        if parent is not None:
+            self.set_transient_for(parent)
+
+        header = Gtk.HeaderBar()
+        header.set_title_widget(Gtk.Label(label="角标面板"))
+        self.clear_btn = Gtk.Button(label="清除手动角标", tooltip_text="清除手动角标（保留 Git 角标）")
+        self.clear_btn.connect("clicked", self._on_clear_clicked)
+        header.pack_start(self.clear_btn)
+        self.set_titlebar(header)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        _set_margins(root, 28)
+        self.set_child(root)
+
+        scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.NEVER)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        scroll.set_child(content)
+        root.append(scroll)
+
+        for title, badges, cols in (("内置角标", CUSTOM_BADGES, 4), ("系统角标", SYSTEM_BADGES, 6)):
+            heading = Gtk.Label(label=title, xalign=0)
+            heading.add_css_class("heading")
+            content.append(heading)
+            content.append(self._make_grid(badges, cols))
+
+        self.connect("close-request", self._on_close_request)
+        self.set_targets(uris, fis)
+        self._timer_id = GLib.timeout_add(1000, self._on_poll)
+
+    @staticmethod
+    def _find_nautilus_window():
+        visible = [w for w in Gtk.Window.list_toplevels() if isinstance(w, Gtk.Window) and w.get_visible()]
+        for w in visible:
+            app = w.get_application()
+            app_id = app.get_application_id() if app is not None else None
+            if app_id and "nautilus" in app_id.lower():
+                return w
+        return next((w for w in visible if not isinstance(w, BadgePickerWindow)), None)
+
+    def _make_grid(self, badges, columns):
+        grid = Gtk.Grid(column_spacing=8, row_spacing=8, column_homogeneous=True)
+        for i, (kw, label) in enumerate(badges):
+            icon = Gtk.Image.new_from_icon_name(f"emblem-{kw}")
+            icon.set_pixel_size(28)
+            text = Gtk.Label(label=label, wrap=True, justify=Gtk.Justification.CENTER)
+            text.add_css_class("ne-badge-label")
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            _set_margins(box, 6)
+            box.append(icon)
+            box.append(text)
+            btn = Gtk.ToggleButton(child=box, tooltip_text=f"{label}（{kw}）")
+            btn.connect("toggled", self._on_badge_toggled, kw)
+            grid.attach(btn, i % columns, i // columns, 1, 1)
+            self._buttons[kw] = btn
+            self._labels[kw] = text
+        return grid
+
+    def set_targets(self, uris, fis):
+        self._uris, self._fis = list(uris), list(fis)
+        self.sync_buttons()
+
+    def sync_buttons(self):
+        self._updating = True
+        try:
+            all_sets = [set(self._store.get(u)) for u in self._uris]
+            for kw, btn in self._buttons.items():
+                active = bool(all_sets) and all(kw in s for s in all_sets)
+                btn.set_active(active)
+                self._labels[kw].set_text(f"{BADGE_LABELS[kw]} ✓" if active else BADGE_LABELS[kw])
+            manual_counts = [len(s - set(GIT_KEYWORDS)) for s in all_sets]
+            self.clear_btn.set_sensitive(any(manual_counts))
+        finally:
+            self._updating = False
+
+    def _on_badge_toggled(self, _btn, kw):
+        if self._updating or not self._uris:
+            return
+        self._store.toggle(self._uris, kw)
+        self._on_change(self._uris, {u: f for u, f in zip(self._uris, self._fis)})
+        self.sync_buttons()
+
+    def _on_clear_clicked(self, _btn):
+        self._store.clear_manual(self._uris)
+        self._on_change(self._uris, {u: f for u, f in zip(self._uris, self._fis)})
+        self.sync_buttons()
+
+    def _on_poll(self):
+        self.sync_buttons()
+        return True
+
+    def _on_close_request(self, *_args):
+        if self._timer_id is not None:
+            GLib.source_remove(self._timer_id)
+            self._timer_id = None
+        cb, self._on_close_cb = self._on_close_cb, None
+        if cb is not None:
+            cb(self)
+        return False
+
+
 class NautilusEmblemExtension(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvider):
     def __init__(self):
         super().__init__()
         self._store = BadgeStore()
         self._config = Config()
         self._handles: dict[str, object] = {}
+        self._picker: BadgePickerWindow | None = None
         self._git_scanning, self._git_queue = False, []
         self._git_procs: dict = {}   # proc -> [root, timer_id|None]
         self._git_results, self._last_git_results = {}, None
         self._git_tick_source = None
         self._last_view_dir, self._switch_timer = None, None
-        cleanup_legacy_metadata(self._store._paths.values())
         if self._config.get("git_auto"):
             self._git_tick_source = GLib.timeout_add(1500, self._on_git_scan_tick)
 
@@ -341,7 +455,7 @@ class NautilusEmblemExtension(GObject.GObject, Nautilus.InfoProvider, Nautilus.M
                     seen.add(id(fi))
                     self._apply(fi, uri)
 
-    # 菜单：仅选中项显示，空白处返回空；name 与背景菜单区分开避免 Nautilus 动作覆盖
+    # 菜单：仅选中项显示一个直接打开图标面板的入口；空白处不显示
     def get_file_items(self, files):
         if not files:
             return []
@@ -349,41 +463,28 @@ class NautilusEmblemExtension(GObject.GObject, Nautilus.InfoProvider, Nautilus.M
         uris = [f.get_uri() for f in fis]
         for u, f in zip(uris, fis):
             self._track(u, f)
-        cur = [set(self._store.get(u)) for u in uris]
-        sub = Nautilus.Menu()
-        for kw, emoji, label in CUSTOM_BADGES:
-            sub.append_item(self._badge_item(kw, emoji, label, cur, uris, fis))
-        sys_menu = Nautilus.Menu()
-        for kw, emoji, label in SYSTEM_BADGES:
-            sys_menu.append_item(self._badge_item(kw, emoji, f"{label} ({kw})", cur, uris, fis))
-        sys_parent = Nautilus.MenuItem(name="NautilusEmblem::system", label="📚 系统角标（18 个）")
-        sys_parent.set_submenu(sys_menu)
-        sub.append_item(sys_parent)
-        clear = Nautilus.MenuItem(name="NautilusEmblem::clear", label="🧹 清除全部手动角标")
-        clear.set_property("sensitive", any(bool(s - set(GIT_KEYWORDS)) for s in cur))
-        clear.connect("activate", self._on_clear, uris, fis)
-        sub.append_item(clear)
         top = Nautilus.MenuItem(name="NautilusEmblem::menu-file", label="🏷️ 角标")
-        top.set_submenu(sub)
+        top.connect("activate", self._on_open_picker, uris, fis)
         return [top]
 
     def get_background_items(self, current_folder):
         return []
 
-    def _badge_item(self, kw, emoji, label, cur, uris, fis):
-        checked = all(kw in s for s in cur)
-        item = Nautilus.MenuItem(name=f"NautilusEmblem::badge-{kw}",
-                                 label=f"{emoji} {label}" + ("  ✓" if checked else ""))
-        item.connect("activate", self._on_toggle, kw, uris, fis)
-        return item
+    def _on_open_picker(self, _item, uris, fis) -> None:
+        if self._picker is not None:
+            self._picker.set_targets(uris, fis)
+            self._picker.present()
+            return
+        self._picker = BadgePickerWindow(
+            self._store, uris, fis,
+            on_change=lambda u, extra: self._refresh(u, extra),
+            on_close=self._on_picker_closed,
+        )
+        self._picker.present()
 
-    def _on_toggle(self, _item, kw, uris, fis) -> None:
-        self._store.toggle(uris, kw)
-        self._refresh(uris, {u: f for u, f in zip(uris, fis)})
-
-    def _on_clear(self, _item, uris, fis) -> None:
-        self._store.clear_manual(uris)
-        self._refresh(uris, {u: f for u, f in zip(uris, fis)})
+    def _on_picker_closed(self, win) -> None:
+        if self._picker is win:
+            self._picker = None
 
     # Git 自动扫描（GLib 主循环异步子进程）
     def _on_git_scan_tick(self):
