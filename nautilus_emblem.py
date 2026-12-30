@@ -398,8 +398,10 @@ class NautilusEmblemExtension(GObject.GObject, Nautilus.InfoProvider, Nautilus.M
         self._git_rescan_pending, self._git_force_refresh = False, False
         self._git_tick_source = None
         self._win_sig, self._switch_timer = None, None
+        self._focus_hooked, self._focus_timer = set(), None
         if self._config.get("git_auto"):
             self._win_sig = self._window_signature()
+            self._hook_focus_signals()
             GLib.timeout_add(500, self._poll_window_switch)
             self._git_tick_source = GLib.timeout_add(1500, self._on_git_scan_tick)
 
@@ -434,7 +436,34 @@ class NautilusEmblemExtension(GObject.GObject, Nautilus.InfoProvider, Nautilus.M
             if isinstance(w, Gtk.Window) and w.get_visible() and not isinstance(w, BadgePickerWindow)
         )
 
+    @staticmethod
+    def _nautilus_windows():
+        return [
+            w for w in Gtk.Window.list_toplevels()
+            if isinstance(w, Gtk.Window) and w.get_visible() and not isinstance(w, BadgePickerWindow)
+        ]
+
+    def _hook_focus_signals(self):
+        for w in self._nautilus_windows():
+            if w not in self._focus_hooked:
+                self._focus_hooked.add(w)
+                w.connect("notify::is-active", self._on_window_active_notify)
+
+    def _on_window_active_notify(self, win, _pspec):
+        # 仅获得焦点时触发；0.3s 防抖合并连续焦点切换
+        if win.is_active() and self._config.get("git_auto"):
+            if self._focus_timer is not None:
+                GLib.source_remove(self._focus_timer)
+            self._focus_timer = GLib.timeout_add(300, self._on_focus_scan)
+
+    def _on_focus_scan(self):
+        self._focus_timer = None
+        if self._config.get("git_auto"):
+            self._start_git_scan()
+        return False
+
     def _poll_window_switch(self):
+        self._hook_focus_signals()  # 新开的 Nautilus 窗口也挂上焦点信号
         sig = self._window_signature()
         if self._win_sig is not None and sig != self._win_sig:
             self._win_sig = sig
@@ -501,13 +530,23 @@ class NautilusEmblemExtension(GObject.GObject, Nautilus.InfoProvider, Nautilus.M
             self._picker = None
 
     # Git 自动扫描（GLib 主循环异步子进程）
+    def _schedule_git_timer(self, delay_ms: int | None = None) -> None:
+        if self._git_tick_source is not None:
+            GLib.source_remove(self._git_tick_source)
+            self._git_tick_source = None
+        if self._config.get("git_auto"):
+            interval = self._config.get("git_scan_interval")
+            if delay_ms is None:
+                if interval <= 0:
+                    return
+                delay_ms = max(10, interval) * 1000
+            self._git_tick_source = GLib.timeout_add(delay_ms, self._on_git_scan_tick)
+
     def _on_git_scan_tick(self):
         self._git_tick_source = None
         if self._config.get("git_auto"):
+            # 下一轮计时在 _finish_git_scan（刷新完成）后统一重置
             self._start_git_scan()
-            interval = self._config.get("git_scan_interval")
-            if interval > 0:
-                self._git_tick_source = GLib.timeout_add(max(10, interval) * 1000, self._on_git_scan_tick)
         return False
 
     def _start_git_scan(self, force_refresh: bool = False) -> None:
@@ -577,3 +616,5 @@ class NautilusEmblemExtension(GObject.GObject, Nautilus.InfoProvider, Nautilus.M
         if self._git_rescan_pending:
             self._git_rescan_pending = False
             GLib.timeout_add(200, self._on_queued_rescan)
+        # 每次扫描刷新完成后重新计时 30 秒兜底，避免切换/焦点扫描后紧接着又跑一次定时扫描
+        self._schedule_git_timer()

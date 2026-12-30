@@ -179,12 +179,14 @@ class ScanRefreshTests(unittest.TestCase):
         ext = types.SimpleNamespace(
             _store=store, _config=Config(os.path.join(tmp, "cfg.json")),
             _handles={}, _git_scanning=True, _git_queue=[], _git_procs={},
-            _git_results={}, _last_git_results=None,
+            _git_results={}, _last_git_results=None, _git_tick_source=77,
             _git_rescan_pending=False, _git_force_refresh=False,
             _refresh=lambda uris: NautilusEmblemExtension._refresh(ext, uris),
             _apply=lambda fi, uri: NautilusEmblemExtension._apply(ext, fi, uri),
             _on_queued_rescan=lambda: NautilusEmblemExtension._on_queued_rescan(ext),
             _start_git_scan=lambda force_refresh=False: NautilusEmblemExtension._start_git_scan(ext, force_refresh),
+            _schedule_git_timer=lambda delay_ms=None: NautilusEmblemExtension._schedule_git_timer(ext, delay_ms),
+            _on_git_scan_tick=lambda: None,
         )
         return ext
 
@@ -215,15 +217,19 @@ class ScanRefreshTests(unittest.TestCase):
             self.assertTrue(ext._git_rescan_pending)
             self.assertTrue(ext._git_force_refresh)
 
-            refreshed, scheduled = [], []
+            refreshed, scheduled, removed = [], [], []
             ext._refresh = refreshed.extend
             ext._git_results = {repo: GIT_PUSH_OK}  # 与上次结果相同也应全量刷新
-            with mock.patch("nautilus_emblem.GLib.timeout_add", side_effect=lambda ms, cb: scheduled.append((ms, cb)) or 1):
+            with mock.patch("nautilus_emblem.GLib.source_remove", side_effect=removed.append), \
+                    mock.patch("nautilus_emblem.GLib.timeout_add", side_effect=lambda ms, cb: scheduled.append((ms, cb)) or 99):
                 NautilusEmblemExtension._finish_git_scan(ext)
             self.assertEqual(refreshed, [Gio.File.new_for_path(repo).get_uri()])
             self.assertFalse(ext._git_rescan_pending)
             self.assertFalse(ext._git_force_refresh)
-            self.assertEqual(scheduled[0][0], 200)
+            # 既有 200ms 后的补扫定时器，也有刷新后重置的 30 秒兜底定时器，旧定时器已移除
+            self.assertEqual([ms for ms, _ in scheduled], [200, 30000])
+            self.assertEqual(removed, [77])
+            self.assertEqual(ext._git_tick_source, 99)
 
 
 if __name__ == "__main__":
