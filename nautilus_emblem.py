@@ -395,9 +395,12 @@ class NautilusEmblemExtension(GObject.GObject, Nautilus.InfoProvider, Nautilus.M
         self._git_scanning, self._git_queue = False, []
         self._git_procs: dict = {}   # proc -> [root, timer_id|None]
         self._git_results, self._last_git_results = {}, None
+        self._git_rescan_pending, self._git_force_refresh = False, False
         self._git_tick_source = None
-        self._last_view_dir, self._switch_timer = None, None
+        self._win_sig, self._switch_timer = None, None
         if self._config.get("git_auto"):
+            self._win_sig = self._window_signature()
+            GLib.timeout_add(500, self._poll_window_switch)
             self._git_tick_source = GLib.timeout_add(1500, self._on_git_scan_tick)
 
     def _track(self, uri: str, fi) -> None:
@@ -411,7 +414,6 @@ class NautilusEmblemExtension(GObject.GObject, Nautilus.InfoProvider, Nautilus.M
                 return
             limit = self._config.get("max_emblems")
             kws = self._store.get(uri)
-            fi.invalidate_extension_info()
             for kw in (kws if limit == 0 else kws[:limit]):
                 fi.add_emblem(kw)
         except Exception as exc:
@@ -422,38 +424,50 @@ class NautilusEmblemExtension(GObject.GObject, Nautilus.InfoProvider, Nautilus.M
             uri = file.get_uri()
             self._track(uri, file)
             self._apply(file, uri)
-            # Nautilus 4.1 无 LocationWidgetProvider：借目录条目加载检测目录切换，防抖后触发扫描
-            parent = Gio.File.new_for_uri(uri).get_parent()
-            p_uri = parent.get_uri() if parent else uri
-            if p_uri != self._last_view_dir:
-                self._last_view_dir = p_uri
-                if self._config.get("git_auto"):
-                    if self._switch_timer is not None:
-                        GLib.source_remove(self._switch_timer)
-                    self._switch_timer = GLib.timeout_add(800, self._on_switch_scan)
+
+    def _window_signature(self):
+        # Nautilus 4.1 切换已缓存目录/标签页时不会重新回调 update_file_info；
+        # 按可见窗口标题（当前位置名）判断切换，不计窗口焦点得失，避免切去终端也触发扫描。
+        return tuple(
+            w.get_title() or ""
+            for w in Gtk.Window.list_toplevels()
+            if isinstance(w, Gtk.Window) and w.get_visible() and not isinstance(w, BadgePickerWindow)
+        )
+
+    def _poll_window_switch(self):
+        sig = self._window_signature()
+        if self._win_sig is not None and sig != self._win_sig:
+            self._win_sig = sig
+            if self._config.get("git_auto"):
+                if self._switch_timer is not None:
+                    GLib.source_remove(self._switch_timer)
+                self._switch_timer = GLib.timeout_add(800, self._on_switch_scan)
+        else:
+            self._win_sig = sig
+        return True
 
     def _on_switch_scan(self):
         self._switch_timer = None
         if self._config.get("git_auto"):
-            self._start_git_scan()
+            self._start_git_scan(force_refresh=True)
         return False
 
     def _refresh(self, uris: list[str], extra: dict | None = None) -> None:
         extra = extra or {}
         for uri in uris:
-            targets = []
+            targets = [self._handles.get(uri), extra.get(uri)]
             try:
                 targets.append(Nautilus.FileInfo.lookup_for_uri(uri))
             except Exception:
                 pass
-            for cand in (self._handles.get(uri), extra.get(uri)):
-                if cand is not None:
-                    targets.append(cand)
-            seen = set()
-            for fi in targets:
-                if fi is not None and id(fi) not in seen:
-                    seen.add(id(fi))
-                    self._apply(fi, uri)
+            fi = next((c for c in targets if c is not None and not c.is_gone()), None)
+            if fi is not None:
+                # 只在这里让 Nautilus 重新走 update_file_info 流程；_apply 内部不 invalidate，避免重复请求循环
+                try:
+                    fi.invalidate_extension_info()
+                except Exception:
+                    pass
+                self._apply(fi, uri)
 
     # 菜单：仅选中项显示一个直接打开图标面板的入口；空白处不显示
     def get_file_items(self, files):
@@ -496,8 +510,12 @@ class NautilusEmblemExtension(GObject.GObject, Nautilus.InfoProvider, Nautilus.M
                 self._git_tick_source = GLib.timeout_add(max(10, interval) * 1000, self._on_git_scan_tick)
         return False
 
-    def _start_git_scan(self) -> None:
+    def _start_git_scan(self, force_refresh: bool = False) -> None:
+        if force_refresh:
+            self._git_force_refresh = True
         if self._git_scanning:
+            # 不丢弃扫描期间的切换请求：本轮结束后立即补扫一次
+            self._git_rescan_pending = True
             return
         self._git_queue = discover_git_repos(self._config.get("git_scan_root"), self._config.get("git_scan_depth"))
         self._git_results, self._git_scanning = {}, True
@@ -542,11 +560,20 @@ class NautilusEmblemExtension(GObject.GObject, Nautilus.InfoProvider, Nautilus.M
         self._git_results[info[0]] = icon
         self._pump_git()
 
+    def _on_queued_rescan(self):
+        self._start_git_scan()
+        return False
+
     def _finish_git_scan(self) -> None:
         results, prev = dict(self._git_results), self._last_git_results
+        refresh_all, self._git_force_refresh = self._git_force_refresh or prev is None, False
         self._store.sync_git(results)
         self._last_git_results, self._git_scanning = results, False
-        changed = set(results) if prev is None else {
-            p for p in set(results) | set(prev) if prev.get(p) != results.get(p)
-        }
-        self._refresh([Gio.File.new_for_path(p).get_uri() for p in changed])
+        if refresh_all:
+            changed = set(results) | set(prev or {})
+        else:
+            changed = {p for p in set(results) | set(prev) if prev.get(p) != results.get(p)}
+        self._refresh([Gio.File.new_for_path(p).get_uri() for p in sorted(changed)])
+        if self._git_rescan_pending:
+            self._git_rescan_pending = False
+            GLib.timeout_add(200, self._on_queued_rescan)

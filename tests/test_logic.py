@@ -4,13 +4,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from gi.repository import Gio  # noqa: E402
 from nautilus_emblem import (  # noqa: E402
-    GIT_PUSH_NO, GIT_PUSH_OK, BadgeStore, Config, _uri_key,
+    GIT_PUSH_NO, GIT_PUSH_OK, BadgeStore, Config, NautilusEmblemExtension, _uri_key,
     discover_git_repos, normalize_keyword, parse_git_status_porcelain_v2,
 )
 
@@ -152,6 +154,76 @@ class GitTests(unittest.TestCase):
             with open(os.path.join(repo, "a.txt"), "a") as f:
                 f.write("dirty")
             self.assertEqual(status_of(repo), GIT_PUSH_NO)
+
+
+class FakeInfo:
+    def __init__(self, uri):
+        self.uri, self.emblems, self.invalidated, self.gone = uri, [], 0, False
+
+    def is_gone(self):
+        return self.gone
+
+    def get_uri(self):
+        return self.uri
+
+    def invalidate_extension_info(self):
+        self.invalidated += 1
+
+    def add_emblem(self, kw):
+        self.emblems.append(kw)
+
+
+class ScanRefreshTests(unittest.TestCase):
+    def _fake_ext(self, tmp):
+        store = BadgeStore(os.path.join(tmp, "badges.json"))
+        ext = types.SimpleNamespace(
+            _store=store, _config=Config(os.path.join(tmp, "cfg.json")),
+            _handles={}, _git_scanning=True, _git_queue=[], _git_procs={},
+            _git_results={}, _last_git_results=None,
+            _git_rescan_pending=False, _git_force_refresh=False,
+            _refresh=lambda uris: NautilusEmblemExtension._refresh(ext, uris),
+            _apply=lambda fi, uri: NautilusEmblemExtension._apply(ext, fi, uri),
+            _on_queued_rescan=lambda: NautilusEmblemExtension._on_queued_rescan(ext),
+            _start_git_scan=lambda force_refresh=False: NautilusEmblemExtension._start_git_scan(ext, force_refresh),
+        )
+        return ext
+
+    def test_apply_does_not_invalidate_and_refresh_invalidates_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ext = self._fake_ext(tmp)
+            repo = os.path.join(tmp, "repo")
+            os.mkdir(repo)
+            uri = Gio.File.new_for_path(repo).get_uri()
+            ext._store.set_many({uri: [GIT_PUSH_OK, "ne-star"]})
+            fi = FakeInfo(uri)
+            ext._apply(fi, uri)
+            self.assertEqual(fi.emblems, [GIT_PUSH_OK, "ne-star"])
+            self.assertEqual(fi.invalidated, 0)
+            ext._handles[uri] = fi
+            with mock.patch("nautilus_emblem.Nautilus.FileInfo.lookup_for_uri", side_effect=RuntimeError):
+                ext._refresh([uri])
+            self.assertEqual(fi.invalidated, 1)
+            self.assertEqual(fi.emblems, [GIT_PUSH_OK, "ne-star", GIT_PUSH_OK, "ne-star"])
+
+    def test_switch_scan_queues_during_running_scan_and_refreshes_all(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ext = self._fake_ext(tmp)
+            repo = os.path.join(tmp, "repo")
+            os.mkdir(repo)
+            ext._last_git_results = {repo: GIT_PUSH_OK}
+            ext._start_git_scan(force_refresh=True)
+            self.assertTrue(ext._git_rescan_pending)
+            self.assertTrue(ext._git_force_refresh)
+
+            refreshed, scheduled = [], []
+            ext._refresh = refreshed.extend
+            ext._git_results = {repo: GIT_PUSH_OK}  # 与上次结果相同也应全量刷新
+            with mock.patch("nautilus_emblem.GLib.timeout_add", side_effect=lambda ms, cb: scheduled.append((ms, cb)) or 1):
+                NautilusEmblemExtension._finish_git_scan(ext)
+            self.assertEqual(refreshed, [Gio.File.new_for_path(repo).get_uri()])
+            self.assertFalse(ext._git_rescan_pending)
+            self.assertFalse(ext._git_force_refresh)
+            self.assertEqual(scheduled[0][0], 200)
 
 
 if __name__ == "__main__":
